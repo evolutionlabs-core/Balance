@@ -14,6 +14,16 @@ Also:
 - Keep UI wording short and plain, use little colour, and don't add success notices.
 - Before adding code, find a similar implementation in Balance and follow its shape.
 
+## Building new features
+
+For a complex new feature, don't one-shot it from a spec or a prompt:
+
+1. Write a detailed spec, and have the agent interview you to fill the gaps.
+2. Make interactive HTML mockups of the core flows and design, and iterate until they feel right.
+3. Give the agent the spec and mockups, break the work into pieces, and build it piece by piece.
+4. Iterate as needed.
+5. If the build drifts too far from the spec, throw it out and start again with what you learned.
+
 ## Commands
 
 - `bin/dev` runs the app on port 3000.
