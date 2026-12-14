@@ -3,6 +3,10 @@
 This plan builds on [`research.md`](research.md) (how the engine works), [`bank-transactions.md`](bank-transactions.md) (input 1, checked against a live Beerus run) and [`books.md`](books.md) (input 2).
 
 - **Goal:** design a standalone engine: a pure Ruby core inside Balance, shaped like `AccountingEngine`.
+- **Source-agnostic:** the core never sees Beerus.
+  - Beerus Connect stands in for an open banking aggregator: users link their bank accounts through it, and Balance syncs their transactions.
+  - Beerus is the first feed adapter. Another aggregator or a statement file is another adapter producing the same `BankLine`.
+  - Anything Beerus-specific (NIP `session_id`, `world_id`, narration layout) stays in its adapter and fills generic fields.
 - **Status:** a plan, not a spec. It becomes the starting draft for step 1 of the build process (spec + interview), then the mockups, then the build.
 - **Defaults:** where the research left a question open, the plan picks a default and says why (§8). Every default can be overridden in the interview.
 
@@ -91,7 +95,7 @@ All are immutable value objects (`Data.define`), like `AccountingEngine::Command
   - Invoice-like tokens `INV[-\s]?\d+` and bill tokens, normalised to `INV1045`.
   - The 12-digit session suffix and NUBANs are never read as references.
   - Same-bank `internal` lines take a second parser path: the payer's NUBAN sits in the narration.
-- **`family_key`:**
+- **`family_key`** (generic: set by the adapter, read by the core):
   - NIP lines: `session_id`.
   - Lines without one: `bank_reference`, scoped to the account and booked date (it is shared within a family).
 - **Dedupe key:**
