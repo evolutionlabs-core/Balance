@@ -1,0 +1,27 @@
+{
+  "data": [
+    {
+      "account_number": "0000000014",
+      "balances": {
+        "as_at": "2026-12-14T11:52:26+01:00",
+        "available": {
+          "amount_minor": 28697425,
+          "currency": "NGN"
+        },
+        "current": {
+          "amount_minor": 28697425,
+          "currency": "NGN"
+        }
+      },
+      "connection_id": "con_zsvcdjyg9eg2fm76",
+      "currency": "NGN",
+      "id": "acc_n4l2rtwpmabobsb5fspo",
+      "institution": {
+        "id": "bank-a",
+        "name": "Bank A"
+      },
+      "name": "Acme Trading Ltd",
+      "type": "current"
+    }
+  ]
+}
