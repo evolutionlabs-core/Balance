@@ -1,0 +1,510 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Level 1: A standalone reconciliation engine</title>
+<link rel="stylesheet" href="report.css">
+</head>
+<body>
+
+<section class="cover">
+  <div>
+    <div class="level">Reconciliation engine · Report 1 of 3 · High-level design</div>
+    <h1>Level 1: A standalone reconciliation engine</h1>
+    <p class="sub">An engine that Balance, or any other app, hooks into. Correctness first: no optimisation and no scaling yet. What the parts are, how they connect, and which algorithms do the work.</p>
+  </div>
+  <div>
+    <div class="glance">
+      <h3>At a glance</h3>
+      <ul>
+        <li><b>One service, one database, one worker.</b> Its own API, its own data, and no knowledge of any client's accounting.</li>
+        <li><b>Clients push what they expect</b> (open invoices, recorded payments); <b>banks push what happened</b> (bank lines). The engine links the two.</li>
+        <li><b>The engine decides; the client posts.</b> It sends match results by webhook; the client writes its own journal entries and confirms.</li>
+        <li><b>A pure matching core</b> runs a cascade of 7 tiers. Each tier sees only what earlier tiers left.</li>
+        <li><b>Append-only.</b> Nothing is edited or deleted. Undo is a new event.</li>
+        <li><b>Automatic only when certain:</b> exact, unique, no tie. Everything else goes to a person, with reasons.</li>
+      </ul>
+    </div>
+    <div class="toc">
+      <div>1. Context: who talks to the engine</div>
+      <div>2. Domain model</div>
+      <div>3. Component architecture</div>
+      <div>4. Integration contract (API + webhooks)</div>
+      <div>5. The pipeline</div>
+      <div>6. The matching cascade</div>
+      <div>7. Core algorithms</div>
+      <div>8. Lifecycles</div>
+      <div>9. Key flows</div>
+      <div>10. Invariants</div>
+      <div>11. Edge-case coverage map</div>
+      <div>12. Deployment and limits</div>
+      <div>13. Out of scope for Level 1</div>
+      <div>14. Sources</div>
+    </div>
+    <p class="meta">December 2026 · Builds on research.md, bank-transactions.md, books.md, plan.md and edge-cases.md in docs/reconciliation.</p>
+  </div>
+</section>
+
+<h2>1. Context: who talks to the engine</h2>
+<div class="fig">
+<pre class="mermaid">
+flowchart LR
+  subgraph Clients["Client apps"]
+    B["Balance<br/>(bookkeeping)"]
+    O["Other apps<br/>(ERP, wallet, PSP)"]
+  end
+  subgraph Banks["Bank data sources"]
+    BC["Beerus Connect<br/>(aggregator API)"]
+    AG["Other aggregators<br/>(Mono, Okra, Plaid-style)"]
+    F["Statement files<br/>(CSV, CAMT.053, MT940, OFX)"]
+  end
+  E(("Reconciliation<br/>engine"))
+  P["People<br/>(reviewers, accountants)"]
+  B -- "book items, rules, decisions" --> E
+  O -- "book items" --> E
+  E -- "webhooks: matches, voids, closes" --> B
+  E -- "webhooks" --> O
+  BC -- "transactions sync" --> E
+  AG -- "transactions sync" --> E
+  F -- "upload" --> E
+  P -- "review queue (via client UI)" --> B
+</pre>
+<div class="cap">Figure 1. The engine sits between bank data and any client's books. It owns matching; clients own accounting.</div>
+</div>
+
+<table>
+<tr><th>Party</th><th>Gives the engine</th><th>Gets from the engine</th></tr>
+<tr><td>Client app (Balance)</td><td>Book items (open invoices and bills, recorded payments, expenses, journals on bank accounts), rules, review decisions</td><td>Match results, suggestions with reasons, voids, close results</td></tr>
+<tr><td>Bank source</td><td>Bank lines: amount, dates, narration, counterparty, references, running balance</td><td>Nothing (read-only)</td></tr>
+<tr><td>Person</td><td>Accept, reject, find other, create, transfer, exclude, close</td><td>A queue of what needs a decision, and why</td></tr>
+</table>
+
+<div class="note"><b>The boundary that makes it standalone:</b> the engine never writes a client's ledger. It returns <i>what should happen</i> (apply ₦98,500 to INV-1043, ₦1,500 difference to bank charges). The client posts that through its own accounting code (in Balance: <code>AccountingEngine</code>) and confirms. Any app with a ledger can therefore use the same engine.</div>
+
+<h2 class="page-break">2. Domain model</h2>
+<div class="fig tall">
+<pre class="mermaid">
+erDiagram
+  TENANT ||--o{ WORKSPACE : has
+  WORKSPACE ||--o{ FEED_ACCOUNT : links
+  WORKSPACE ||--o{ BOOK_ITEM : holds
+  WORKSPACE ||--o{ RULE : defines
+  FEED_ACCOUNT ||--o{ RAW_RECORD : receives
+  RAW_RECORD ||--o{ BANK_LINE : "parsed into"
+  BANK_LINE }o--|| BANK_EVENT : "grouped into"
+  BANK_EVENT ||--o{ DECISION : "decided by"
+  DECISION ||--o| MATCH : "recorded as"
+  MATCH ||--|{ ALLOCATION : contains
+  MATCH ||--o{ DIFFERENCE : contains
+  MATCH ||--|{ MATCH_EVENT : "history"
+  ALLOCATION }o--|| BOOK_ITEM : "applies to"
+  ALLOCATION }o--|| BANK_LINE : "from"
+  FEED_ACCOUNT ||--o{ PERIOD : "closed in"
+</pre>
+<div class="cap">Figure 2. Entities. A match is a set of allocations (bank line → book item, amount) plus differences, with an append-only history.</div>
+</div>
+
+<table>
+<tr><th>Entity</th><th>What it is</th><th>Mutable?</th><th>Key fields</th></tr>
+<tr><td>Workspace</td><td>One client's set of books (one company)</td><td>Settings only</td><td>tenant, base currency, client id</td></tr>
+<tr><td>Feed account</td><td>A bank account connected through a source, linked to the client's GL bank account</td><td>Link only</td><td>source, external account id, currency, GL account ref</td></tr>
+<tr><td>Raw record</td><td>Exactly what the source sent</td><td>Never</td><td>payload, content hash, generation, received at</td></tr>
+<tr><td>Bank line</td><td>One cleaned bank transaction</td><td>New version on change</td><td>external id, signed amount (minor units), booked/value date, narration, counterparty, references, group key, running balance</td></tr>
+<tr><td>Bank event</td><td>Lines that belong together (principal + fees + reversals)</td><td>Derived</td><td>group key, principal, net amount, kind</td></tr>
+<tr><td>Book item</td><td>Something in the client's books that may meet a bank line</td><td>Client-owned; versioned</td><td>kind, direction, open amount, total, dates, party, party bank accounts, references, group id</td></tr>
+<tr><td>Rule</td><td>Client-defined "how to treat" a line</td><td>Versioned</td><td>conditions, action, target account, priority</td></tr>
+<tr><td>Decision</td><td>The engine's output for one bank event</td><td>Never</td><td>outcome, proposals, reasons, engine/model version</td></tr>
+<tr><td>Match</td><td>A recorded link plus allocations and differences</td><td>Never (events only)</td><td>allocations, differences, actor, idempotency key</td></tr>
+<tr><td>Match event</td><td>matched, confirmed, voided, moved</td><td>Never</td><td>type, actor, reason, at</td></tr>
+<tr><td>Period</td><td>A statement range for one feed account</td><td>Open → locked</td><td>start, end, opening, closing, difference</td></tr>
+</table>
+
+<h2 class="page-break">3. Component architecture</h2>
+<div class="fig">
+<pre class="mermaid">
+flowchart TB
+  API["Public API<br/>auth · idempotency keys · validation"]
+  CON["Source connectors<br/>Beerus · aggregators · file parsers"]
+  RAW[("Raw store")]
+  NORM["Normaliser + dedupe"]
+  GRP["Grouper"]
+  BI[("Book item store")]
+  CASC["Matching core (pure, no I/O)<br/>internal → exact → rules → shortlist →<br/>score → assign → combinations"]
+  DEC["Decider"]
+  Q["Review queue API"]
+  REC["Recorder<br/>(only writer of matches)"]
+  DB[("Engine database")]
+  OUT[("Outbox")]
+  WH["Webhook dispatcher"]
+  CL["Close service"]
+  SCH["Scheduler + worker"]
+  API --> CON
+  API --> BI
+  API --> Q
+  API --> CL
+  SCH --> CON
+  CON --> RAW --> NORM --> GRP --> CASC
+  BI --> CASC
+  CASC --> DEC --> REC
+  Q --> REC
+  REC --> DB
+  REC --> OUT --> WH
+  CL --> DB
+</pre>
+<div class="cap">Figure 3. Components. The matching core is a pure function; only the recorder writes matches; the outbox makes delivery reliable.</div>
+</div>
+
+<table>
+<tr><th>Component</th><th>Responsibility</th><th>Writes?</th></tr>
+<tr><td>Public API</td><td>Authenticate clients, enforce idempotency keys, validate payloads, scope every call to a workspace</td><td>No</td></tr>
+<tr><td>Source connectors</td><td>One adapter per source. Pull (cursor sync) or accept files. Hide every source-specific detail</td><td>Raw store</td></tr>
+<tr><td>Normaliser</td><td>Raw → canonical bank line: sign, minor units, dates, cleaned narration, references, counterparty, dedupe key</td><td>Bank lines</td></tr>
+<tr><td>Grouper</td><td>Join lines that belong together; net out self-cancelling families</td><td>No (derived)</td></tr>
+<tr><td>Book item store</td><td>The client's candidates, kept in sync by the client</td><td>Book items</td></tr>
+<tr><td>Matching core</td><td>Cascade of tiers → proposals with scores and reasons</td><td>No</td></tr>
+<tr><td>Decider</td><td>auto / suggest / open / self-cleared</td><td>No</td></tr>
+<tr><td>Recorder</td><td>Re-check, then write match + allocations + event + outbox row in one transaction</td><td>Yes (only one)</td></tr>
+<tr><td>Webhook dispatcher</td><td>Deliver outbox rows to clients, signed, retried, idempotent</td><td>Delivery log</td></tr>
+<tr><td>Review queue API</td><td>Serve suggestions and open lines; accept, reject, manual match</td><td>Via recorder</td></tr>
+<tr><td>Close service</td><td>Check opening + cleared = statement; lock the period</td><td>Period</td></tr>
+<tr><td>Scheduler + worker</td><td>Run syncs and matching runs; retries</td><td>Job state</td></tr>
+</table>
+
+<h2 class="page-break">4. Integration contract</h2>
+<h3>4.1 How book items reach the engine</h3>
+<table>
+<tr><th>Option</th><th>How</th><th>For</th><th>Against</th><th>Level 1 choice</th></tr>
+<tr><td><b>Push</b></td><td>Client upserts book items via API and sends changes as they happen</td><td>Engine has everything locally; fast; deterministic replay; works offline from the client</td><td>Client must keep it in sync; data duplicated</td><td><b>Chosen</b></td></tr>
+<tr><td>Pull</td><td>Engine calls a client "candidates" endpoint per bank line</td><td>No duplicated data</td><td>Slow; client outage blocks matching; replay not deterministic</td><td>No</td></tr>
+<tr><td>Shared database</td><td>Engine reads client tables</td><td>No sync</td><td>Not standalone; couples schemas</td><td>No</td></tr>
+</table>
+
+<h3>4.2 API resources</h3>
+<table>
+<tr><th>Resource</th><th>Operations</th><th>Purpose</th></tr>
+<tr><td><code>/workspaces</code></td><td>create, show</td><td>One per client company</td></tr>
+<tr><td><code>/feed_accounts</code></td><td>create (link), show, update (GL link)</td><td>Connect a bank account through a source; link it to the client's GL bank account</td></tr>
+<tr><td><code>/statement_imports</code></td><td>create (file)</td><td>Upload a statement file</td></tr>
+<tr><td><code>/syncs</code></td><td>create</td><td>Trigger a sync now</td></tr>
+<tr><td><code>/book_items</code></td><td>create (batch upsert), update, show</td><td>Client's candidates, keyed by the client's own id and version</td></tr>
+<tr><td><code>/bank_lines</code></td><td>index, show</td><td>Lines with their status and decision</td></tr>
+<tr><td><code>/suggestions</code></td><td>index, show</td><td>The review queue</td></tr>
+<tr><td><code>/matches</code></td><td>create (manual or accept), show</td><td>Record a match</td></tr>
+<tr><td><code>/matches/:id/confirmation</code></td><td>create</td><td>Client confirms its entries posted</td></tr>
+<tr><td><code>/matches/:id/void</code></td><td>create</td><td>Undo (appends a void event)</td></tr>
+<tr><td><code>/rejections</code></td><td>create</td><td>"Not this one": a negative label</td></tr>
+<tr><td><code>/exclusions</code></td><td>create, destroy</td><td>Exclude a line from matching and close</td></tr>
+<tr><td><code>/rules</code></td><td>CRUD (versioned)</td><td>Client rules</td></tr>
+<tr><td><code>/periods</code>, <code>/periods/:id/close</code></td><td>create, show</td><td>Month-end check and lock</td></tr>
+<tr><td><code>/decisions/:id</code></td><td>show</td><td>Full explanation of any decision</td></tr>
+</table>
+
+<h3>4.3 Webhooks</h3>
+<table>
+<tr><th>Event</th><th>When</th><th>Client action</th></tr>
+<tr><td><code>bank_line.created</code></td><td>New line stored</td><td>Optional: show in feed</td></tr>
+<tr><td><code>suggestion.created</code></td><td>A line needs a person</td><td>Show in queue</td></tr>
+<tr><td><code>match.created</code></td><td>Auto or accepted match</td><td>Post entries (payment, difference, create); then confirm</td></tr>
+<tr><td><code>match.voided</code></td><td>Undo, or bank removed/changed the line</td><td>Reverse the posted entries</td></tr>
+<tr><td><code>feed.gap_detected</code></td><td>Running balance does not add up</td><td>Warn; close blocked</td></tr>
+<tr><td><code>feed.reconnect_required</code></td><td>Consent expired</td><td>Ask the user to reconnect</td></tr>
+<tr><td><code>period.closed</code></td><td>Month locked</td><td>Lock items in the client</td></tr>
+</table>
+<p class="small">Every webhook is signed (HMAC-SHA256 of the body), carries an event id, and may arrive more than once or out of order. Clients deduplicate on the event id.</p>
+
+<h3>4.4 The two-phase match handshake</h3>
+<div class="fig">
+<pre class="mermaid">
+sequenceDiagram
+  autonumber
+  participant E as Engine
+  participant C as Client (Balance)
+  participant L as Client ledger (AccountingEngine)
+  E->>E: Record match (status: pending_confirmation)
+  E-->>C: webhook match.created {allocations, differences, creates}
+  C->>L: Post payment / difference / create entries
+  alt posted
+    C->>E: POST /matches/:id/confirmation {entry ids}
+    E->>E: status: confirmed · book items cleared
+  else rejected by ledger (e.g. period closed)
+    C->>E: POST /matches/:id/void {reason}
+    E->>E: void event · line back to queue
+  end
+</pre>
+<div class="cap">Figure 4. The engine never assumes the client posted. A match is only confirmed once the client says its entries exist.</div>
+</div>
+
+<h2 class="page-break">5. The pipeline</h2>
+<div class="fig">
+<pre class="mermaid">
+flowchart LR
+  S1["1 Store raw"] --> S2["2 Normalise<br/>+ dedupe"] --> S3["3 Group"] --> S4["4 Cascade"] --> S5["5 Decide"] --> S6["6 Record"] --> S7["7 Deliver"]
+  BI["Book items"] --> S4
+  S6 -.-> S8["8 Close<br/>(monthly)"]
+</pre>
+<div class="cap">Figure 5. Every bank line takes the same path. Steps 3–5 are pure; steps 1, 2 and 6 write; step 7 delivers.</div>
+</div>
+<table>
+<tr><th>#</th><th>Step</th><th>Input → output</th><th>Algorithm</th><th>Writes</th></tr>
+<tr><td>1</td><td>Store raw</td><td>Source page/file → raw record</td><td>Content hash; reject repeats</td><td>Raw store</td></tr>
+<tr><td>2</td><td>Normalise + dedupe</td><td>Raw → bank lines</td><td>Per-source parser; reference extraction (regex + normalisation); unique-key dedupe; running-balance continuity check</td><td>Bank lines</td></tr>
+<tr><td>3</td><td>Group</td><td>Lines → bank events</td><td>Union-find on group keys; zero-sum netting; opposite-sign pairing for own transfers</td><td>No</td></tr>
+<tr><td>4</td><td>Cascade</td><td>Events + book items + rules → proposals</td><td>See §6 and §7</td><td>No</td></tr>
+<tr><td>5</td><td>Decide</td><td>Proposals → outcome</td><td>Three-way decision with tie and cap vetoes</td><td>No</td></tr>
+<tr><td>6</td><td>Record</td><td>Decision → match</td><td>Optimistic re-check; one transaction; idempotency key; outbox row</td><td>Matches, events, outbox</td></tr>
+<tr><td>7</td><td>Deliver</td><td>Outbox → webhook</td><td>At-least-once, signed, exponential back-off</td><td>Delivery log</td></tr>
+<tr><td>8</td><td>Close</td><td>Period + statement balance → locked period</td><td>Opening + Σ cleared = closing</td><td>Period</td></tr>
+</table>
+
+<h2>6. The matching cascade</h2>
+<div class="fig tall">
+<pre class="mermaid">
+flowchart TB
+  IN["Bank event"] --> T0{"0 Bank-internal<br/>self-cancel? own transfer? fees?"}
+  T0 -- yes --> SC["self-cleared / transfer / charge proposal"]
+  T0 -- no --> T1{"1 Exact<br/>reference or known payer<br/>+ same amount + one fit"}
+  T1 -- "one fit" --> PA["proposal: auto candidate"]
+  T1 -- "none / many" --> T2{"2 Rules<br/>how to treat this line"}
+  T2 -- "rule fires" --> PR["proposal: create (suggest unless auto rule)"]
+  T2 -- "no rule" --> T3["3 Shortlist (blocking)<br/>amount pass · close-amount pass · reference pass"]
+  T3 --> T4["4 Score each pair<br/>Fellegi–Sunter weights"]
+  T4 --> T5["5 Assign<br/>best overall one-to-one fit + tie test"]
+  T5 -- "no 1:1 fit" --> T6["6 Combinations<br/>one payment ↔ many items"]
+  T5 --> D["Decide"]
+  T6 --> D
+  PA --> D
+  PR --> D
+  SC --> D
+</pre>
+<div class="cap">Figure 6. Sure and cheap first; uncertain and costly last. Book-item pool A (existing payments) is tried before pool B (open invoices), so a payment is never recorded twice.</div>
+</div>
+
+<table>
+<tr><th>Outcome</th><th>Condition</th><th>Effect</th></tr>
+<tr><td><b>auto</b></td><td>Tier 0 or 1, unique, exact amount, no tie, no cap; or an auto rule</td><td>Recorded with no person</td></tr>
+<tr><td><b>suggest</b></td><td>Scored above the suggest threshold; any combination; fee or WHT difference; any rule</td><td>Queue, with reasons and the best proposals</td></tr>
+<tr><td><b>open</b></td><td>No candidate, a tie, or the search hit its cap</td><td>Queue as unmatched; searchable by hand</td></tr>
+<tr><td><b>self-cleared</b></td><td>Lines net to zero (failed transfer + reversal)</td><td>Recorded; nothing for the client to post</td></tr>
+</table>
+
+<h2 class="page-break">7. Core algorithms</h2>
+<p>n = bank events, m = open book items, k = candidates per event after blocking, s = text length, g = events in a conflict group, c = items in a combination search (≤ 25), r = rules.</p>
+<table>
+<tr><th>Where</th><th>Algorithm</th><th>What it does</th><th>Cost</th><th>Why it is needed</th></tr>
+<tr><td>Store raw</td><td>SHA-256 content hash</td><td>Identifies an exact repeat page or file</td><td>O(bytes)</td><td>Re-delivery is normal</td></tr>
+<tr><td>Normalise</td><td>Regex extraction + token normalisation</td><td><code>INV-1042</code>, <code>inv 1042</code> → <code>INV1042</code>; strips session ids and account numbers</td><td>O(n·s)</td><td>References hide in free text</td></tr>
+<tr><td>Normalise</td><td>Unique key / fingerprint + occurrence index</td><td>Dedupe by source id; files by (date, amount, text, n-th occurrence)</td><td>O(n log n) index</td><td>No duplicates; two identical real lines both kept</td></tr>
+<tr><td>Normalise</td><td>Running-balance continuity</td><td>prev balance + amount = balance after</td><td>O(n)</td><td>Detects missing lines before trusting a month</td></tr>
+<tr><td>Group</td><td>Union-find (disjoint sets)</td><td>Joins lines sharing a group key (session, bank reference)</td><td>O(n·α(n)) ≈ linear</td><td>Fees, taxes, reversals belong to their principal</td></tr>
+<tr><td>Tier 0</td><td>Zero-sum netting; opposite-sign pairing</td><td>Failed transfer + reversal → 0; own transfer legs paired</td><td>O(n) with hashing</td><td>These are not book matches</td></tr>
+<tr><td>Tier 1</td><td>Hash join on (reference, amount) and (payer account, amount)</td><td>Exact candidates in one pass</td><td>O(n + m)</td><td>Certain matches, instantly</td></tr>
+<tr><td>Tier 2</td><td>Ordered predicate evaluation</td><td>First matching rule by priority</td><td>O(n·r)</td><td>Deterministic, explainable treatment</td></tr>
+<tr><td>Tier 3</td><td>Blocking: multiple narrow passes, unioned</td><td>Same amount ±window; close amount; reference/name token</td><td>O(n log m + n·k)</td><td>Avoids comparing every pair (n·m)</td></tr>
+<tr><td>Tier 4</td><td>Fellegi–Sunter log-likelihood weights</td><td>Σ log(m/u) for agreeing fields, log((1−m)/(1−u)) for disagreeing</td><td>O(n·k)</td><td>A score that can be explained field by field</td></tr>
+<tr><td>Tier 4</td><td>Jaro–Winkler (names), Damerau–Levenshtein (references)</td><td>Similarity despite typos, truncation, "LTD" vs "LIMITED"</td><td>O(s²) per pair</td><td>Narrations are messy</td></tr>
+<tr><td>Tier 5</td><td>Hungarian algorithm (assignment problem)</td><td>Best total score; no item used twice</td><td>O(g³) per conflict group</td><td>Greedy picks can starve another line</td></tr>
+<tr><td>Tier 5</td><td>Margin (tie) test, both directions</td><td>Best vs second best within δ → person</td><td>O(k)</td><td>Ties must never be automatic</td></tr>
+<tr><td>Tier 6</td><td>Subset-sum, meet-in-the-middle (Horowitz–Sahni)</td><td>Which of one party's open items add up to the payment (± tolerance)</td><td>O(2^(c/2)·c); c ≤ 25 → ~10⁵</td><td>One payment for many invoices</td></tr>
+<tr><td>Decide</td><td>Three-way decision (link / possible / non-link)</td><td>auto / suggest / open</td><td>O(1)</td><td>"Automatic" must be a promise</td></tr>
+<tr><td>Record</td><td>Optimistic concurrency + idempotency key</td><td>Re-check versions; same key → same result</td><td>O(1) per match</td><td>No double posting on retry or race</td></tr>
+<tr><td>Deliver</td><td>Transactional outbox</td><td>Webhook row written in the same transaction as the match</td><td>O(1)</td><td>No lost or phantom webhooks</td></tr>
+<tr><td>Close</td><td>Balance equation</td><td>opening + Σ cleared − closing = 0</td><td>O(lines in period)</td><td>Proves the month</td></tr>
+</table>
+
+<div class="note"><b>Why subset-sum is the hard part.</b> Finding which invoices add up to a payment is NP-complete: each extra invoice doubles the combinations. Three limits keep it safe: search only one customer's open items, cap at 25 items, and stop at a time budget. Several fitting subsets count as a tie. A capped search is reported as "capped", never as "no match".</div>
+
+<h3>Worked score (Fellegi–Sunter, illustrative weights)</h3>
+<table>
+<tr><th>Field compared</th><th>Agrees?</th><th>m</th><th>u</th><th>Weight (log₂)</th></tr>
+<tr><td>Reference INV1043</td><td>yes</td><td>0.95</td><td>0.001</td><td>+9.9</td></tr>
+<tr><td>Amount (₦98,500 vs ₦100,000)</td><td>no, but gap = fee tolerance</td><td>0.10</td><td>0.002</td><td>+5.6</td></tr>
+<tr><td>Payer name "ADA OBI" vs customer "Ada Obi Ltd"</td><td>yes (JW 0.93)</td><td>0.90</td><td>0.01</td><td>+6.5</td></tr>
+<tr><td>Date gap 3 days after due</td><td>yes (in window)</td><td>0.85</td><td>0.30</td><td>+1.5</td></tr>
+<tr><td colspan="4"><b>Total</b></td><td><b>+23.5 → suggest</b> (amount not exact)</td></tr>
+</table>
+
+<h2 class="page-break">8. Lifecycles</h2>
+<div class="grid2">
+<div class="fig">
+<pre class="mermaid">
+stateDiagram-v2
+  [*] --> new
+  new --> suggested
+  new --> matched
+  new --> open
+  suggested --> matched: accept
+  suggested --> open: reject
+  open --> matched: manual
+  new --> self_cleared
+  new --> excluded
+  matched --> new: void
+  excluded --> new: undo
+</pre>
+<div class="cap">Bank line</div>
+</div>
+<div class="fig">
+<pre class="mermaid">
+stateDiagram-v2
+  [*] --> pending_confirmation
+  pending_confirmation --> confirmed: client posted
+  pending_confirmation --> voided: client rejected
+  confirmed --> voided: undo / bank change
+  voided --> [*]
+</pre>
+<div class="cap">Match</div>
+</div>
+<div class="fig">
+<pre class="mermaid">
+stateDiagram-v2
+  [*] --> uncleared
+  uncleared --> partially_cleared: partial allocation
+  partially_cleared --> cleared: residual 0
+  uncleared --> cleared: full allocation
+  cleared --> reconciled: period locked
+  cleared --> uncleared: match voided
+</pre>
+<div class="cap">Book item (clearing)</div>
+</div>
+<div class="fig">
+<pre class="mermaid">
+stateDiagram-v2
+  [*] --> open
+  open --> balanced: difference = 0
+  balanced --> open: new line or void
+  balanced --> locked: finish
+  locked --> open: undo latest only
+</pre>
+<div class="cap">Period</div>
+</div>
+</div>
+
+<h2 class="page-break">9. Key flows</h2>
+<h3>9.1 A new bank line, matched automatically</h3>
+<div class="fig">
+<pre class="mermaid">
+sequenceDiagram
+  autonumber
+  participant S as Beerus Connect
+  participant I as Ingestion
+  participant M as Matching core
+  participant R as Recorder
+  participant C as Client
+  I->>S: sync(cursor)
+  S-->>I: added / modified / removed, next cursor
+  I->>I: store raw · normalise · dedupe · continuity
+  I->>M: bank events (grouped)
+  M->>M: cascade → exact hit INV-1042, unique
+  M->>R: decision: auto
+  R->>R: re-check versions · write match + outbox (1 txn)
+  R-->>C: webhook match.created
+  C->>R: confirmation {entry ids}
+</pre>
+</div>
+<h3>9.2 A suggestion reviewed by a person</h3>
+<div class="fig">
+<pre class="mermaid">
+sequenceDiagram
+  autonumber
+  participant P as Person
+  participant C as Client UI
+  participant E as Engine
+  E-->>C: webhook suggestion.created
+  P->>C: open queue
+  C->>E: GET /suggestions
+  E-->>C: proposals + reasons
+  alt accept
+    P->>C: accept (maybe edit allocation)
+    C->>E: POST /matches {decision id, allocations}
+    E-->>C: webhook match.created
+  else reject
+    C->>E: POST /rejections {decision id, item}
+    E->>E: label stored · next candidate or open
+  end
+</pre>
+</div>
+<h3>9.3 Month end</h3>
+<div class="fig">
+<pre class="mermaid">
+flowchart LR
+  A["Statement closing balance<br/>(feed end-of-day or user)"] --> B["opening + Σ cleared − closing"]
+  B --> C{"= 0 and no gaps?"}
+  C -- yes --> D["Lock period<br/>cleared → reconciled"]
+  C -- no --> E["Show unmatched lines,<br/>uncleared items, gaps"]
+  E --> F["Match, create, or flagged adjustment"] --> B
+</pre>
+</div>
+
+<h2>10. Invariants (always true, tested by property tests)</h2>
+<table>
+<tr><th>#</th><th>Invariant</th><th>Enforced by</th></tr>
+<tr><td>I1</td><td>Σ allocations + Σ differences = the bank event's principal</td><td>Core + recorder check</td></tr>
+<tr><td>I2</td><td>No book item allocated beyond its open amount; no bank line beyond its amount</td><td>Recorder re-check in the transaction</td></tr>
+<tr><td>I3</td><td>Nothing crosses workspace, feed account or currency</td><td>Query scope + core filter</td></tr>
+<tr><td>I4</td><td>Same inputs → same decisions</td><td>Pure core, versioned rules and weights</td></tr>
+<tr><td>I5</td><td>Same idempotency key → same result, no second write</td><td>Unique key on matches</td></tr>
+<tr><td>I6</td><td>Nothing edited or deleted; undo is a void event</td><td>No update/delete paths on history tables</td></tr>
+<tr><td>I7</td><td>Auto never on a tie, a cap hit, or a non-exact amount</td><td>Decider</td></tr>
+<tr><td>I8</td><td>A locked period changes only by undoing the latest close</td><td>Close service</td></tr>
+</table>
+
+<h2 class="page-break">11. Edge-case coverage map</h2>
+<p>The 133 cases in <code>edge-cases.md</code>, by the component that owns them.</p>
+<table>
+<tr><th>Component</th><th>Cases owned</th><th>Examples</th></tr>
+<tr><td>Connectors + raw store</td><td>A1–A6, A28–A31</td><td>Repeated pages, cursor reset, consent expired, sync fails half way</td></tr>
+<tr><td>Normaliser</td><td>A7–A25</td><td>Modified/removed lines, identical real lines, time zones, gaps, zero amounts</td></tr>
+<tr><td>Grouper + tier 0</td><td>B1–B14, B23</td><td>Fees, failed transfer + reversal across months, own transfers</td></tr>
+<tr><td>Rules</td><td>B15–B21, D6–D9</td><td>Interest, loans, direct debits; rule vs exact; stale rules</td></tr>
+<tr><td>Cascade + decider</td><td>C1–C35, D1–D15</td><td>Partial/over/short pay, WHT deduction, retainers, third-party payer, ties, caps</td></tr>
+<tr><td>Recorder + handshake</td><td>E1–E10</td><td>Races, retries, crash mid-record, undo inside a locked month</td></tr>
+<tr><td>Close service</td><td>F1–F9</td><td>Today's balance, gaps, timing differences, late lines</td></tr>
+<tr><td>API edge</td><td>G1–G5</td><td>Cross-workspace access, unlinked feed, permissions</td></tr>
+</table>
+
+<h2>12. Deployment and limits at Level 1</h2>
+<div class="fig">
+<pre class="mermaid">
+flowchart LR
+  C["Clients"] --> A["Engine app<br/>(API + core)"]
+  A --> P[("Postgres<br/>data + job queue + outbox")]
+  W["Worker<br/>(syncs, matching runs, webhooks)"] --> P
+  W --> S["Bank sources"]
+  W --> C
+</pre>
+<div class="cap">Figure 7. One app, one worker, one Postgres. The queue and outbox live in Postgres.</div>
+</div>
+<table>
+<tr><th>Property</th><th>Level 1 value</th></tr>
+<tr><td>Consistency</td><td>Strong: one database, one transaction per match</td></tr>
+<tr><td>Concurrency</td><td>One matching run per feed account at a time (advisory lock)</td></tr>
+<tr><td>Comfortable load (estimate)</td><td>Thousands of bank lines a day across all tenants; ~10k open items per account</td></tr>
+<tr><td>Latency (estimate)</td><td>Line visible in the queue within one sync interval (e.g. 15 min)</td></tr>
+<tr><td>Failure model</td><td>Retry from the cursor; idempotent everywhere; outbox for delivery</td></tr>
+</table>
+
+<h2>13. Out of scope for Level 1</h2>
+<table>
+<tr><th>Not in Level 1</th><th>Where it goes</th></tr>
+<tr><td>Throughput targets, partitioning, queues, sharding, caching</td><td>Report 2</td></tr>
+<tr><td>Learned weights, calibration, models, LLM parsing, agents</td><td>Report 3</td></tr>
+<tr><td>Matching pending lines (tentative matches)</td><td>After posted path is proven</td></tr>
+<tr><td>Foreign currency (FX differences)</td><td>Decision pending (edge case C32)</td></tr>
+<tr><td>Card/POS settlement reports as a source</td><td>Decision pending (B17)</td></tr>
+<tr><td>Many-to-many matches beyond suggestion</td><td>Report 2 (min-cost flow)</td></tr>
+</table>
+
+<h2>14. Sources</h2>
+<ul class="small">
+<li>Fellegi &amp; Sunter (1969), record linkage; Winkler, EM estimation of weights — census.gov/library/working-papers/2000/adrm/rr2000-05.html</li>
+<li>Kuhn (1955), Hungarian method; Horowitz &amp; Sahni (1974), meet-in-the-middle subset-sum</li>
+<li>Modern Treasury: expected payments, reconciliation rules, tentative reconciliation — docs.moderntreasury.com/reconciliation/docs</li>
+<li>Blnk reconciliation (matching rules, dry run, drift) — mintlify.com/blnkfinance/blnk/guides/reconciliation</li>
+<li>Lerian Matcher (standalone Go reconciliation engine; hexagonal; webhooks) — github.com/LerianStudio/matcher</li>
+<li>Hyperswitch reconciliation (transformation → staging → rule engine; 2-, 3- and N-way) — docs.hyperswitch.io</li>
+<li>Formance reconciliation service (policy-based, standalone HTTP + Postgres) — github.com/formancehq/reconciliation</li>
+<li>Plaid transactions sync (added/modified/removed, pending → posted) — plaid.com/docs/transactions</li>
+<li>Beerus Connect partner API (evolutionlabs-core/beerus) and the live run in bank-transactions.md</li>
+</ul>
+
+</body>
+</html>

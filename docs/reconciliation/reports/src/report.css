@@ -1,0 +1,35 @@
+@page { size: A4; margin: 16mm 14mm 18mm 14mm; }
+* { box-sizing: border-box; }
+body { font-family: "Inter", "Helvetica Neue", Arial, sans-serif; color: #1f2328; font-size: 10.2pt; line-height: 1.45; margin: 0; }
+h1 { font-size: 26pt; margin: 0 0 6px; letter-spacing: -0.5px; }
+h2 { font-size: 15pt; margin: 22px 0 8px; padding-bottom: 4px; border-bottom: 2px solid #1f2328; break-after: avoid; }
+h3 { font-size: 11.5pt; margin: 14px 0 6px; break-after: avoid; }
+p { margin: 4px 0 8px; }
+ul { margin: 4px 0 8px 18px; padding: 0; }
+li { margin: 2px 0; }
+table { width: 100%; border-collapse: collapse; margin: 6px 0 12px; font-size: 8.9pt; break-inside: auto; }
+th, td { border: 1px solid #d0d7de; padding: 4px 6px; vertical-align: top; text-align: left; }
+th { background: #f3f4f6; font-weight: 600; }
+tr { break-inside: avoid; }
+code { font-family: "SFMono-Regular", Menlo, Consolas, monospace; font-size: 8.6pt; background: #f3f4f6; padding: 0 3px; border-radius: 3px; }
+.cover { height: 250mm; display: flex; flex-direction: column; justify-content: space-between; break-after: page; }
+.cover .level { font-size: 11pt; text-transform: uppercase; letter-spacing: 2px; color: #57606a; }
+.cover .sub { font-size: 13pt; color: #424a53; max-width: 150mm; }
+.cover .meta { font-size: 9.5pt; color: #57606a; }
+.glance { border: 2px solid #1f2328; padding: 10px 14px; margin: 10px 0 14px; break-inside: avoid; }
+.glance h3 { margin-top: 0; }
+.note { border-left: 4px solid #0969da; background: #f6f8fa; padding: 6px 10px; margin: 8px 0 12px; font-size: 9.2pt; break-inside: avoid; }
+.warn { border-left: 4px solid #bf8700; background: #fff8e5; padding: 6px 10px; margin: 8px 0 12px; font-size: 9.2pt; break-inside: avoid; }
+.fig { margin: 8px 0 14px; text-align: center; break-inside: avoid; }
+.fig .cap { font-size: 8.6pt; color: #57606a; margin-top: 4px; }
+.fig svg { max-width: 100%; height: auto; }
+pre.mermaid { margin: 0; background: none; }
+.toc { columns: 2; font-size: 9.6pt; }
+.toc div { margin: 2px 0; }
+.page-break { break-before: page; }
+.small { font-size: 8.6pt; color: #57606a; }
+.grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.tag { display: inline-block; border: 1px solid #1f2328; border-radius: 3px; padding: 0 4px; font-size: 8pt; font-weight: 600; }
+.fig svg { max-height: 165mm; }
+.fig.tall svg { max-height: 215mm; }
+.fig.short svg { max-height: 95mm; }

@@ -1,0 +1,371 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Level 2: Optimisation and scaling</title>
+<link rel="stylesheet" href="report.css">
+</head>
+<body>
+
+<section class="cover">
+  <div>
+    <div class="level">Reconciliation engine · Report 2 of 3 · High-level design</div>
+    <h1>Level 2: Optimisation and scaling</h1>
+    <p class="sub">Taking the Level 1 engine from one service and one database to a platform many apps hook into. How much load to plan for, where the time goes, how the system is split, and which algorithms keep it fast without losing correctness.</p>
+  </div>
+  <div>
+    <div class="glance">
+      <h3>At a glance</h3>
+      <ul>
+        <li><b>Size by bank lines, not by users.</b> Three load tiers: 70, 3,500 and 12,000 lines per second at peak.</li>
+        <li><b>Backfills, not daily traffic, set the peak.</b> Linking one account can pull 90 days of history at once.</li>
+        <li><b>The write path is the limit.</b> Matching is in-memory and cheap; recording a match is a database transaction.</li>
+        <li><b>Split by tenant, then by bank account, then by direction.</b> Matching never crosses those lines, so the work partitions cleanly.</li>
+        <li><b>One writer per partition, fenced.</b> Correctness at scale comes from ownership, not locks.</li>
+        <li><b>Incremental matching.</b> A change re-runs only the blocks it touches.</li>
+        <li><b>Grow in stages,</b> each started by a measured trigger, not by prediction.</li>
+      </ul>
+    </div>
+    <div class="note"><b>All numbers are estimates</b> from published benchmarks and arithmetic, not measurements of this engine. §11 lists the load tests that turn them into facts.</div>
+    <div class="toc">
+      <div>1. Load model: what we size for</div>
+      <div>2. Targets (SLOs)</div>
+      <div>3. Where the time goes</div>
+      <div>4. Capacity per component</div>
+      <div>5. Scaled architecture</div>
+      <div>6. Partitioning and ownership</div>
+      <div>7. Incremental matching</div>
+      <div>8. Algorithms for scale</div>
+      <div>9. Growth stages and triggers</div>
+      <div>10. Failure modes</div>
+      <div>11. Observability and load testing</div>
+      <div>12. Data lifecycle and security at scale</div>
+      <div>13. Sources</div>
+    </div>
+    <p class="meta">December 2026 · Companion to Report 1 (standalone engine) and Report 3 (AI).</p>
+  </div>
+</section>
+
+<h2>1. Load model: what we size for</h2>
+<p>The unit of load is the <b>bank line</b>. Everything else (API calls, book item updates, webhooks) scales with it.</p>
+<table>
+<tr><th>Tier</th><th>Who</th><th>Assumption</th><th>Lines / day</th><th>Average / s</th><th>Peak / s</th></tr>
+<tr><td><b>T1</b></td><td>Balance at launch</td><td>1,000 workspaces × 2 accounts × 150 lines/day</td><td>300k</td><td>3.5</td><td><b>~70</b> (×20)</td></tr>
+<tr><td><b>T2</b></td><td>Balance at scale</td><td>50,000 workspaces × 2 × 150</td><td>15M</td><td>174</td><td><b>~3,500</b> (×20)</td></tr>
+<tr><td><b>T3</b></td><td>Engine as a platform (PSPs, wallets, ERPs)</td><td>Mixed clients</td><td>100M</td><td>1,160</td><td><b>~12,000</b> (×10)</td></tr>
+</table>
+<p class="small">Reference point: Uber reports ~1.2 billion settlements a month across 50+ payment providers (≈ 40M/day, ≈ 460/s average). T3 is the same order of magnitude.</p>
+
+<h3>1.1 Why the peak factor is high</h3>
+<div class="fig short">
+<pre class="mermaid">
+flowchart LR
+  A["New workspace links 2 accounts"] --> B["Backfill: 90 days × 150 lines × 2<br/>= 27,000 lines at once"]
+  C["500 sign-ups on a busy day"] --> D["13.5M backfill lines<br/>(as much as a full day of T2 traffic)"]
+  E["Banks post in batches<br/>(morning, end of day)"] --> F["Bursts every few hours"]
+  G["Month end"] --> H["Imports, closes, reviews together"]
+</pre>
+</div>
+
+<h3>1.2 Requests per bank line</h3>
+<table>
+<tr><th>Traffic</th><th>Per bank line (estimate)</th><th>At T2 peak (3,500 lines/s)</th></tr>
+<tr><td>Source sync calls (pages of ~200 lines)</td><td>0.005</td><td>~18 req/s outbound</td></tr>
+<tr><td>Book item upserts from clients (invoices, payments, edits)</td><td>2</td><td>~7,000 req/s (batched: ~70 req/s of 100 items)</td></tr>
+<tr><td>Webhooks to clients (match, suggestion, void)</td><td>1.5</td><td>~5,250 deliveries/s</td></tr>
+<tr><td>Client confirmations</td><td>1</td><td>~3,500 req/s</td></tr>
+<tr><td>Queue reads and review actions</td><td>0.3</td><td>~1,000 req/s</td></tr>
+<tr><td><b>Total API in + out</b></td><td><b>~5</b></td><td><b>~17,000 req/s unbatched · ~5,000 batched</b></td></tr>
+</table>
+<div class="note"><b>Batching is the first optimisation.</b> Batch endpoints for book items, confirmations and webhook payloads cut request rate by 3–10× at no cost to correctness.</div>
+
+<h2>2. Targets (SLOs)</h2>
+<table>
+<tr><th>Signal</th><th>Target</th><th>Why</th></tr>
+<tr><td>Line received → decision</td><td>p95 &lt; 60 s (daily traffic); &lt; 30 min for a 90-day backfill</td><td>Users see matches "now"</td></tr>
+<tr><td>Decision → webhook delivered</td><td>p95 &lt; 10 s</td><td>Client books update promptly</td></tr>
+<tr><td>API latency</td><td>p99 &lt; 300 ms reads, &lt; 500 ms writes</td><td>Interactive review</td></tr>
+<tr><td>Month-end close check</td><td>&lt; 5 s for 10k lines</td><td>Interactive close</td></tr>
+<tr><td>Availability</td><td>99.9% API; matching may lag but never lose data</td><td>Matching is asynchronous by design</td></tr>
+<tr><td>Durability</td><td>Zero lost raw records or matches (RPO 0 for commits)</td><td>Financial records</td></tr>
+<tr><td>Auto-match precision</td><td>≥ 99%, measured by audit (Report 3)</td><td>Scaling must not lower it</td></tr>
+</table>
+
+<h2 class="page-break">3. Where the time goes</h2>
+<p>n = bank events, m = open items per account, k = candidates per event (~5), s = text length (~40), g = conflict group size, c = items in a combination search (≤ 25), r = rules.</p>
+<table>
+<tr><th>Stage</th><th>Algorithm</th><th>Time</th><th>Space</th><th>Bottleneck?</th></tr>
+<tr><td>Store raw</td><td>Content hash</td><td>O(bytes)</td><td>O(n)</td><td>I/O only</td></tr>
+<tr><td>Normalise</td><td>Regex + token normalisation</td><td>O(n·s)</td><td>O(n)</td><td>No</td></tr>
+<tr><td>Dedupe</td><td>Unique index (+ Bloom filter pre-check)</td><td>O(n log n)</td><td>O(n)</td><td>Index writes</td></tr>
+<tr><td>Group</td><td>Union-find</td><td>O(n·α(n))</td><td>O(n)</td><td>No</td></tr>
+<tr><td>Exact tier</td><td>Hash join</td><td>O(n + m)</td><td>O(m)</td><td>No</td></tr>
+<tr><td>Rules</td><td>Ordered predicates</td><td>O(n·r)</td><td>O(r)</td><td>Only with thousands of rules</td></tr>
+<tr><td>Shortlist</td><td>Multi-pass blocking on indexes</td><td>O(n log m + n·k)</td><td>O(m)</td><td>Cold index loads</td></tr>
+<tr><td>Score</td><td>Fellegi–Sunter + string similarity</td><td>O(n·k·s²)</td><td>O(n·k)</td><td>No (short strings)</td></tr>
+<tr><td>Assign</td><td>Components, then Hungarian / LAPJV</td><td>O(Σ g³)</td><td>O(g²)</td><td>Only if blocking fails</td></tr>
+<tr><td>Combinations</td><td>Meet-in-the-middle, capped</td><td>O(2^(c/2)·c) ≈ 10⁵ ops</td><td>O(2^(c/2))</td><td>Budget-limited</td></tr>
+<tr><td><b>Record</b></td><td>Transaction: ~8 row writes per match</td><td>O(log N) per row</td><td>O(1)</td><td><b>Yes: the limit</b></td></tr>
+<tr><td>Deliver</td><td>Outbox → HTTP</td><td>Network-bound</td><td>O(pending)</td><td>Slow clients</td></tr>
+</table>
+<div class="fig short">
+<pre class="mermaid">
+flowchart LR
+  A["Pure core<br/>~50–200 µs / event"] --> B["Record<br/>~2–5 ms / match (single)<br/>~0.1–0.2 ms / match (batched)"] --> C["Deliver<br/>~50–500 ms / webhook (client-bound)"]
+</pre>
+<div class="cap">Figure 1. Per-event cost by stage (estimates). Recording and delivery dominate; both are fixed by batching and concurrency, not by faster matching.</div>
+</div>
+
+<h2>4. Capacity per component (estimates)</h2>
+<table>
+<tr><th>Component</th><th>Throughput per unit</th><th>Basis</th><th>Units needed at T2 peak</th><th>At T3 peak</th></tr>
+<tr><td>Pure matching core</td><td>5k–20k events/s per CPU core</td><td>In-memory hash and index lookups, k ≈ 5</td><td>1–2 cores</td><td>2–4 cores</td></tr>
+<tr><td>Recorder, one serial lane</td><td>200–500 matches/s single; 5k+/s batched (50 per txn)</td><td>~8 rows per match</td><td>1 lane is enough per account</td><td>Many lanes, by partition</td></tr>
+<tr><td>Postgres primary (well-provisioned)</td><td>~5k–10k matches/s with batching</td><td>SoftwareMill: ~15k ledger TPS batched, ~6.4k with explicit locking, single node</td><td>1 primary</td><td>2–4 shards</td></tr>
+<tr><td>Ingest (COPY / multi-row insert)</td><td>10k–50k lines/s per node</td><td>Bulk load</td><td>1 node</td><td>1–2 nodes</td></tr>
+<tr><td>Postgres job queue (SKIP LOCKED)</td><td>~1k–12k jobs/s (published range is wide)</td><td>Blog benchmarks</td><td>Enough</td><td>Move to a log (Kafka)</td></tr>
+<tr><td>Webhook dispatcher</td><td>~2k–4k deliveries/s per 200 concurrent connections</td><td>50–100 ms per client round trip</td><td>2 pods</td><td>4–6 pods</td></tr>
+<tr><td>Stateless API</td><td>~1k–3k req/s per pod</td><td>Typical JSON API</td><td>2–5 pods</td><td>6–15 pods</td></tr>
+</table>
+<div class="warn"><b>Hot accounts.</b> A single account with very high volume (a PSP settlement account with 1M lines/day ≈ 12/s average, ~120/s peak) is still within one batched lane. The real hot-row risk is <b>clearing state on popular book items</b>, solved by the ownership model in §6, not by locks. Contention, not volume, is what collapses ledger throughput (one MySQL case: 76 TPS from row locks on one hot account).</div>
+
+<h2 class="page-break">5. Scaled architecture</h2>
+<div class="fig tall">
+<pre class="mermaid">
+flowchart TB
+  CL["Client apps"] --> GW["API gateway<br/>auth · rate limits · idempotency cache"]
+  GW --> API["API pods (stateless)"]
+  SRC["Bank sources"] <--> CON["Connector fleet<br/>token bucket per source · circuit breakers"]
+  CON --> OBJ[("Object storage<br/>raw payloads by hash")]
+  CON --> LOG[["Event log (Kafka)<br/>raw · lines · book-item changes · decisions"]]
+  API --> LOG
+  LOG --> NW["Normalise + group workers"]
+  NW --> LOG
+  LOG --> MW["Match workers<br/>own partitions · in-memory open-item index"]
+  MW --> RW["Recorder (one per partition, fenced)"]
+  RW --> PG[("Postgres, sharded by tenant<br/>(Citus) + read replicas")]
+  PG --> CDC["Outbox relay (CDC)"]
+  CDC --> LOG
+  LOG --> WD["Webhook dispatcher pool<br/>retries · dead-letter queue"]
+  WD --> CL
+  PG --> AN[("Analytics store<br/>(ClickHouse)")]
+  API --> PG
+  API --> RC[("Redis<br/>idempotency keys · rate limits")]
+</pre>
+<div class="cap">Figure 2. Level 2 architecture. The event log decouples stages; partitions give ownership; Postgres stays the system of record.</div>
+</div>
+<table>
+<tr><th>Added at Level 2</th><th>Why</th><th>Algorithm / pattern</th></tr>
+<tr><td>Event log (Kafka or Redpanda)</td><td>Decouple stages; replay history after a rule or model change; absorb backfill spikes</td><td>Partitioned append-only log; consumer groups</td></tr>
+<tr><td>Partition-owning match workers</td><td>Keep each account's open items in memory; no cross-worker races</td><td>Rendezvous / consistent hashing for assignment</td></tr>
+<tr><td>Fenced recorder</td><td>A stale owner after a rebalance cannot write</td><td>Fencing tokens (epoch number checked in every write)</td></tr>
+<tr><td>Sharded Postgres</td><td>Write capacity grows with shards; tenants isolated</td><td>Hash distribution on tenant id; co-located tables</td></tr>
+<tr><td>Object storage for raw</td><td>Keep raw forever without bloating the database</td><td>Content-addressed (hash) keys</td></tr>
+<tr><td>CDC outbox relay</td><td>Reliable events without polling the outbox</td><td>Log-based change data capture</td></tr>
+<tr><td>Connector fleet</td><td>Respect each bank/aggregator's limits; fail independently</td><td>Token bucket; exponential back-off with jitter; circuit breaker</td></tr>
+<tr><td>Analytics store</td><td>Reports and metrics without loading the primary</td><td>Columnar store fed by CDC</td></tr>
+</table>
+
+<h2 class="page-break">6. Partitioning and ownership</h2>
+<div class="fig">
+<pre class="mermaid">
+flowchart TB
+  T["Tenant<br/>(shard key)"] --> W["Workspace"]
+  W --> FA1["Feed account A<br/>(partition key)"]
+  W --> FA2["Feed account B"]
+  FA1 --> IN1["Inflow lane<br/>vs receivables, payments in"]
+  FA1 --> OUT1["Outflow lane<br/>vs payables, expenses"]
+  FA2 --> IN2["Inflow lane"]
+  FA2 --> OUT2["Outflow lane"]
+  IN1 --> O1["Owner: match worker 3<br/>epoch 17"]
+  OUT1 --> O1
+</pre>
+<div class="cap">Figure 3. Matching never crosses tenant, account or currency, and inflows never match outflows (the sign veto). Each level is a safe split.</div>
+</div>
+<table>
+<tr><th>Level</th><th>Split key</th><th>What it buys</th><th>What crosses it (handled specially)</th></tr>
+<tr><td>Shard</td><td>tenant id</td><td>Write scale; isolation; noisy-neighbour limits</td><td>Nothing</td></tr>
+<tr><td>Partition</td><td>feed account id</td><td>Single owner; in-memory index; ordering</td><td>Own-account transfers between two feed accounts → a transfer pairing step keyed by group key</td></tr>
+<tr><td>Lane</td><td>direction (in / out)</td><td>Two writers per account</td><td>Reversals (handled before lanes, in grouping)</td></tr>
+</table>
+
+<h3>6.1 Ownership instead of locks</h3>
+<div class="fig">
+<pre class="mermaid">
+sequenceDiagram
+  autonumber
+  participant K as Event log
+  participant W1 as Worker 1 (old owner)
+  participant W2 as Worker 2 (new owner)
+  participant DB as Postgres
+  K->>W2: partition FA-1 assigned, epoch 18
+  W2->>DB: claim FA-1 epoch 18 (only if current &lt; 18)
+  W1->>DB: write match with epoch 17
+  DB-->>W1: rejected (stale epoch)
+  W2->>DB: rebuild open-item index for FA-1
+  W2->>DB: write match with epoch 18
+  DB-->>W2: ok
+</pre>
+<div class="cap">Figure 4. Fencing. A paused or partitioned old worker cannot write after a rebalance.</div>
+</div>
+<div class="note"><b>Client edits still race with the engine.</b> A client may change a book item while the engine is matching it. Each book item carries a version; the recorder writes only if the version it matched is still current (optimistic concurrency). A loser is re-decided, never forced.</div>
+
+<h2 class="page-break">7. Incremental matching</h2>
+<p>Re-running everything on every change does not scale. Each change marks only the <b>blocks</b> it can affect as dirty; only those are re-run.</p>
+<div class="fig">
+<pre class="mermaid">
+flowchart LR
+  A["New bank line"] --> D["Dirty blocks"]
+  B["Book item created or changed"] --> D
+  C["Rule created or changed"] --> D
+  V["Match voided"] --> D
+  D --> K1["(account, amount bucket)"]
+  D --> K2["(account, party)"]
+  D --> K3["(account, reference token)"]
+  K1 --> R["Re-run cascade for open events<br/>in these blocks only"]
+  K2 --> R
+  K3 --> R
+</pre>
+<div class="cap">Figure 5. A change only re-opens the questions it can change the answer to.</div>
+</div>
+<table>
+<tr><th>Change</th><th>Blocks marked dirty</th><th>Never re-decided</th></tr>
+<tr><td>New bank line</td><td>Its own event only</td><td>—</td></tr>
+<tr><td>New or changed book item</td><td>(account, amount bucket), (account, party), its reference tokens</td><td>Recorded matches</td></tr>
+<tr><td>Rule change</td><td>Open events the rule's conditions could hit (indexed by counterparty and text tokens)</td><td>Matches made under the old version</td></tr>
+<tr><td>Match voided</td><td>The released line and items' blocks</td><td>Other matches</td></tr>
+<tr><td>Model or weights change</td><td>All open events, replayed in shadow first</td><td>Recorded matches</td></tr>
+</table>
+
+<h3>7.1 The in-memory open-item index (per partition)</h3>
+<table>
+<tr><th>Structure</th><th>Key → value</th><th>Serves</th><th>Cost</th></tr>
+<tr><td>Hash map</td><td>(amount, currency) → items</td><td>Exact tier, amount pass</td><td>O(1)</td></tr>
+<tr><td>Sorted array / B-tree</td><td>amount → items</td><td>Close-amount pass (range)</td><td>O(log m)</td></tr>
+<tr><td>Interval check</td><td>item date window</td><td>Date filter</td><td>O(1)</td></tr>
+<tr><td>Inverted index</td><td>reference token → items</td><td>Reference pass</td><td>O(1)</td></tr>
+<tr><td>Hash map</td><td>(bank code, account no.) → party</td><td>Known payer</td><td>O(1)</td></tr>
+<tr><td>Per-party sorted amounts</td><td>party → open amounts</td><td>Combination search</td><td>O(c)</td></tr>
+</table>
+<p class="small">Memory estimate: ~1 KB per open item → 10k items per account ≈ 10 MB. A worker owning 2,000 accounts holds ≈ 20 GB at the extreme; typical SME accounts hold hundreds, not thousands, of open items. Indexes rebuild from Postgres on assignment in seconds.</p>
+
+<h2 class="page-break">8. Algorithms for scale</h2>
+<table>
+<tr><th>Problem at scale</th><th>Algorithm</th><th>Effect</th></tr>
+<tr><td>Fast "seen it already?" at ingest</td><td><b>Bloom filter</b> per feed account in front of the unique index</td><td>Skips most index probes for new lines; false positives fall back to the index</td></tr>
+<tr><td>How common is this amount? (the u in Fellegi–Sunter)</td><td><b>Count-min sketch</b> / histogram of amounts per tenant</td><td>"₦5,000 agrees" weighs less than "₦47,350 agrees", computed in O(1)</td></tr>
+<tr><td>Blocking without missing near-misses</td><td><b>Sorted-neighbourhood</b> blocking over several sort keys; <b>MinHash LSH</b> on narration shingles</td><td>Recall up without n·m comparisons</td></tr>
+<tr><td>Assignment over large conflict sets</td><td><b>Connected components</b> first, then <b>Jonker–Volgenant (LAPJV)</b> or the <b>auction algorithm</b></td><td>Most components have size 1; LAPJV is faster than classic Hungarian in practice; auction parallelises</td></tr>
+<tr><td>Many-to-many allocation (partials across several lines and items)</td><td><b>Min-cost max-flow</b>: lines → items with capacities = amounts, cost = −score</td><td>Optimal allocation of amounts, not just pairs; polynomial time</td></tr>
+<tr><td>Hard combination cases</td><td><b>Meet-in-the-middle</b> (c ≤ 25); <b>bitset DP</b> when amounts are small; <b>branch and bound</b> with sorted pruning; <b>CP-SAT / ILP</b> offline with a time limit</td><td>Bounded time; hardest cases solved off the hot path and suggested</td></tr>
+<tr><td>Repeated combination work</td><td>Memoised per-party subset sums, invalidated on item change</td><td>Second search for the same customer is near-free</td></tr>
+<tr><td>Partition assignment</td><td><b>Rendezvous hashing</b></td><td>Minimal movement when workers join or leave</td></tr>
+<tr><td>Out-of-order bank data</td><td><b>Event-time watermarks</b> per feed account</td><td>Close waits until a day is complete; late lines handled explicitly</td></tr>
+<tr><td>Tamper evidence for audit</td><td><b>Hash chain</b> over match events per account</td><td>Any edit to history breaks the chain</td></tr>
+<tr><td>Overload</td><td><b>Token bucket</b>, <b>back-pressure</b> from log lag, <b>exponential back-off with jitter</b></td><td>Degrade by lagging, never by dropping</td></tr>
+<tr><td>Exactly-once effects over at-least-once delivery</td><td><b>Idempotency keys</b> + <b>transactional outbox</b> + consumer dedupe table</td><td>No double posting, no lost events</td></tr>
+</table>
+
+<h3>8.1 Many-to-many as a flow network</h3>
+<div class="fig short">
+<pre class="mermaid">
+flowchart LR
+  S(("source")) -- "₦180,000" --> L1["Line 1 ₦180,000"]
+  S -- "₦50,000" --> L2["Line 2 ₦50,000"]
+  L1 -- "cost −score" --> I1["INV1045 ₦100,000"]
+  L1 -- "cost −score" --> I2["INV1046 ₦80,000"]
+  L2 -- "cost −score" --> I2
+  L2 -- "cost −score" --> I3["INV1050 ₦50,000"]
+  I1 -- "₦100,000" --> T(("sink"))
+  I2 -- "₦80,000" --> T
+  I3 -- "₦50,000" --> T
+</pre>
+<div class="cap">Figure 6. Capacities are amounts; costs are negative scores. The cheapest maximum flow is the best allocation of money, including partials.</div>
+</div>
+
+<h2 class="page-break">9. Growth stages and triggers</h2>
+<div class="fig short">
+<pre class="mermaid">
+flowchart LR
+  S0["Stage 0<br/>Level 1 monolith<br/>1 app · 1 worker · 1 Postgres"] --> S1["Stage 1<br/>worker pool · SKIP LOCKED queue<br/>read replica · monthly partitions"]
+  S1 --> S2["Stage 2<br/>event log · partition owners<br/>object storage · CDC outbox"]
+  S2 --> S3["Stage 3<br/>sharded Postgres (Citus)<br/>analytics store · multi-region DR"]
+</pre>
+</div>
+<table>
+<tr><th>Move to</th><th>Trigger (measured)</th><th>Main change</th><th>Fits tier</th></tr>
+<tr><td>Stage 1</td><td>Decision p95 &gt; 60 s, or worker CPU &gt; 70% sustained</td><td>More workers, queue on SKIP LOCKED, read replica for queue reads, table partitioning by month</td><td>T1</td></tr>
+<tr><td>Stage 2</td><td>Queue &gt; 2k jobs/s, backfills delay daily traffic, or replay needed</td><td>Event log; partition-owning match workers; fencing; raw payloads to object storage</td><td>T1 → T2</td></tr>
+<tr><td>Stage 3</td><td>Primary write CPU &gt; 60% at peak, or tenant isolation required</td><td>Shard by tenant; analytics off the primary; second region for disaster recovery</td><td>T2 → T3</td></tr>
+</table>
+<div class="note"><b>Do not skip stages.</b> Each stage adds operational cost. Stage 0 with batching comfortably covers T1; the triggers decide the next step.</div>
+
+<h2>10. Failure modes</h2>
+<table>
+<tr><th>Failure</th><th>Effect without care</th><th>Mitigation</th></tr>
+<tr><td>Worker crashes mid-batch</td><td>Partial writes</td><td>One transaction per batch; offsets committed after the write</td></tr>
+<tr><td>Message delivered twice</td><td>Double match / double webhook</td><td>Idempotency key on match; consumer dedupe table</td></tr>
+<tr><td>Rebalance during a write</td><td>Two owners write</td><td>Fencing tokens</td></tr>
+<tr><td>Client edits an item mid-match</td><td>Match on stale amount</td><td>Version check; re-decide</td></tr>
+<tr><td>Source API down or rate-limited</td><td>Sync storms, bans</td><td>Circuit breaker; back-off with jitter; resume from cursor</td></tr>
+<tr><td>Source resets its history (new generation)</td><td>Duplicates or mixed data</td><td>Generation id on every line; auto off until confirmed</td></tr>
+<tr><td>Client webhook endpoint down</td><td>Lost notifications</td><td>Retries with back-off for days; dead-letter queue; replay API</td></tr>
+<tr><td>Poison message (unparseable line)</td><td>Partition stuck</td><td>Park in a dead-letter topic; alert; continue</td></tr>
+<tr><td>Database failover</td><td>Lost recent commits</td><td>Synchronous replica for RPO 0; idempotent retry after failover</td></tr>
+<tr><td>Backfill flood</td><td>Daily traffic delayed</td><td>Separate backfill priority lane; per-tenant quotas</td></tr>
+<tr><td>Noisy tenant</td><td>Others slowed</td><td>Per-tenant rate limits and partition quotas</td></tr>
+</table>
+
+<h2 class="page-break">11. Observability and load testing</h2>
+<table>
+<tr><th>Metric</th><th>Type</th><th>Alert when</th></tr>
+<tr><td>Log lag per partition (events, seconds)</td><td>Throughput</td><td>&gt; 60 s for 5 min</td></tr>
+<tr><td>Decision latency p50/p95/p99</td><td>Latency</td><td>p95 &gt; SLO</td></tr>
+<tr><td>Record batch size, txn time, retries</td><td>Write path</td><td>Retries &gt; 1%</td></tr>
+<tr><td>Webhook success rate, age of oldest pending</td><td>Delivery</td><td>Oldest &gt; 10 min</td></tr>
+<tr><td>Auto rate, suggest rate, open rate per tenant</td><td>Quality</td><td>Sudden drop (source format change)</td></tr>
+<tr><td>Continuity gaps, generation resets</td><td>Data integrity</td><td>Any</td></tr>
+<tr><td>Combination searches capped (%)</td><td>Algorithm health</td><td>&gt; 5%</td></tr>
+<tr><td>Unmatched lines older than 7 days</td><td>Backlog</td><td>Rising trend</td></tr>
+</table>
+<h3>Load tests that turn the estimates into facts</h3>
+<table>
+<tr><th>Test</th><th>Shape</th><th>Pass when</th></tr>
+<tr><td>Steady T2</td><td>3,500 lines/s for 1 h, realistic mix</td><td>All SLOs met; no lag growth</td></tr>
+<tr><td>Backfill storm</td><td>500 new workspaces linking at once (13.5M lines)</td><td>Daily traffic p95 unaffected; backfill done &lt; 30 min each</td></tr>
+<tr><td>Hot account</td><td>1 account at 500 lines/s</td><td>No lock waits; lane keeps up</td></tr>
+<tr><td>Chaos</td><td>Kill workers, force rebalances, fail over the DB</td><td>Zero duplicates, zero lost matches (checked by invariants)</td></tr>
+<tr><td>Replay</td><td>Re-run a month after a rule change</td><td>Deterministic; only open events change</td></tr>
+</table>
+<p class="small">Synthetic load can come from Beerus (simulated banks) plus a generator that emits matching book items with known answers, so every run also measures precision and recall.</p>
+
+<h2>12. Data lifecycle and security at scale</h2>
+<table>
+<tr><th>Data</th><th>Hot (database)</th><th>Cold</th><th>Note</th></tr>
+<tr><td>Raw payloads</td><td>Pointer + hash</td><td>Object storage, kept for the statutory period</td><td>Retention period to confirm with counsel</td></tr>
+<tr><td>Bank lines, matches, events</td><td>Current + 13 months</td><td>Partitions detached to cheaper storage</td><td>Still queryable for audit</td></tr>
+<tr><td>Decision snapshots</td><td>90 days</td><td>Object storage</td><td>Needed for learning and disputes</td></tr>
+<tr><td>Source access tokens</td><td>Encrypted per tenant (envelope keys)</td><td>—</td><td>Never in logs or events</td></tr>
+</table>
+<ul>
+<li><b>Tenant isolation:</b> tenant id on every row and message; row-level security as a second guard; property tests that no cross-tenant pair is produced.</li>
+<li><b>Personal data:</b> narrations and counterparty names are personal data (Nigeria Data Protection Act 2023); minimise copies, mask in logs and analytics.</li>
+<li><b>Webhooks:</b> HMAC-signed, timestamped, replay-protected.</li>
+</ul>
+
+<h2>13. Sources</h2>
+<ul class="small">
+<li>Uber settlement accounting (~1.2B settlements/month, 50+ PSPs; ingestion → processing → reconciliation) — uber.com/blog/ubers-advanced-settlement-accounting-system</li>
+<li>Uber real-time data infrastructure (Kafka + Flink) — arxiv.org/pdf/2104.00087</li>
+<li>Stripe Ledger (immutable log; bounded imperfection at scale) — stripe.com/blog/ledger-stripe-system-for-tracking-and-validating-money-movement</li>
+<li>SoftwareMill, TigerBeetle vs PostgreSQL benchmarks (~42k vs ~15k batched vs ~6.4k locking TPS, single node) — softwaremill.com/tigetbeetle-vs-postgresql-performance-benchmark-harness-cloud-tests</li>
+<li>TigerBeetle on contention vs throughput — tigerbeetle.com/blog/2026-03-19-a-trillion-transactions</li>
+<li>Postgres SKIP LOCKED queue benchmarks (wide range, ~1k–35k jobs/s) — dbos.dev/blog/making-postgres-queues-scale; techcommunity.microsoft.com (vacuum caveats)</li>
+<li>BlockingPy, ANN and LSH blocking for record linkage — arxiv.org/abs/2504.04266</li>
+<li>Horowitz &amp; Sahni (1974) meet-in-the-middle; Jonker &amp; Volgenant (1987) LAPJV; Bertsekas auction algorithm; Ahuja, Magnanti &amp; Orlin, network flows</li>
+<li>Kleppmann, fencing tokens and distributed locks; Richardson, transactional outbox</li>
+<li>Stripe idempotency keys; webhook retry and dedupe practice</li>
+</ul>
+
+</body>
+</html>
