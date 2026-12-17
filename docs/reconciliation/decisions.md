@@ -13,7 +13,7 @@ Decided 2026-12-17.
 
 Decided 2026-12-17. Replaces the event log and cursor reads first written under D1.
 
-- The engine is a standalone component, like Kafka or Flink: its own package, versioned on its own, with no dependency on Balance or any host.
+- The engine is a self-contained library with no dependency on Balance's models. Where it lives is D3.
 - It runs inside the host app. No URL, no HTTP, no polling.
 - The host passes bank lines and book items in. The engine returns decisions: auto-matches, suggestions and exceptions.
 - The host stores the decisions and posts entries. In Balance that is `AccountingEngine.post`, in the same transaction as recording the match.
@@ -38,6 +38,15 @@ Why the handshake goes: the host records the match and posts its entries in one 
 Kept: the algorithms, the matching pipeline steps 1 to 5, the rules that must always hold, and the edge case catalogue.
 
 Level 2 changes meaning: the engine scales with the host's workers, measured as bank lines reconciled per second per process.
+
+## D3. Build it as a module inside Balance first
+
+Decided 2026-12-17.
+
+- The engine starts as a namespaced module in Balance, shaped like `AccountingEngine`, not as a separate gem or service.
+- Its boundary is kept so it can be split out later: plain data in, decisions out, no Active Record models, no database access, no reference to Balance classes.
+- Balance-side code (loading snapshots, recording matches, posting) lives outside that namespace.
+- Split it into its own package when a second app needs it.
 
 Open:
 
