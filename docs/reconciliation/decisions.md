@@ -48,6 +48,18 @@ Decided 2026-12-17.
 - Balance-side code (loading snapshots, recording matches, posting) lives outside that namespace.
 - Split it into its own package when a second app needs it.
 
+## D4. Learning, replay, backfill and tolerances
+
+Decided 2026-12-17.
+
+| Topic | Decision |
+|---|---|
+| Weights | One shipped default set. Each workspace is then fitted on its own matches only. No workspace's data trains another's. |
+| Replay | Each match stores the fields it was decided on, its scores, and the engine, model and rule versions. Full input snapshots are not stored. |
+| Learning from an accepted suggestion | The payer's account is learned at once. A withholding tax rate is learned only after two consistent payments. |
+| 90-day backfill | Suggest only, never auto-match, because some of those periods may be closed. |
+| Tolerances | Per workspace, with shipped defaults. Only owners and admins can change them. |
+
 Open:
 
 - State. Rules, tolerances, learned match weights and match history: does the host store them and pass them in, or does the engine define a storage interface that the host implements?
