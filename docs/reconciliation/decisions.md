@@ -60,7 +60,21 @@ Decided 2026-12-17.
 | 90-day backfill | Suggest only, never auto-match, because some of those periods may be closed. |
 | Tolerances | Per workspace, with shipped defaults. Only owners and admins can change them. |
 
-Open:
+## Deferred
 
-- State. Rules, tolerances, learned match weights and match history: does the host store them and pass them in, or does the engine define a storage interface that the host implements?
-- Candidates. Does the host pass all open items in on each call, or does the engine ask the host for candidates (amount and date window) through an interface?
+State and candidates. Decided 2026-12-17 to come back to this later.
+
+The question: where rules, learned weights and match history live, and how the engine gets the open items to match against.
+
+A reviewer recommended the following. It is not accepted yet.
+
+- The engine never writes. Balance passes in one snapshot: bank lines, open items fetched in one query, rules, tolerances and a versioned weights model.
+- The engine returns decisions, each with the conditions that must still hold when it is recorded.
+- Balance records each match in one transaction: lock, re-check the conditions, write the match, post through `AccountingEngine`.
+- A batch job rebuilds the weights from Balance's match history as a new version.
+
+Risks the reviewer found, which hold whatever is chosen:
+
+- Two bank accounts can auto-match the same invoice at once. Lock the invoice and re-check before recording.
+- `Invoices::Posting#record_payment!` raises `ActiveRecord::Rollback` inside a plain `Invoice.transaction`. Inside an outer transaction that rollback is ignored, so a payment can be saved without its journal entry.
+- A retry that creates a new source row is posted twice. Derive the source id from the idempotency key.
